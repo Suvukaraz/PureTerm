@@ -10,6 +10,7 @@
 package pureedit
 
 import (
+	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -223,6 +224,7 @@ func (a *App) closeTabNow(id int) {
 	}
 	a.tabs[idx].closeFolds()
 	a.tabs[idx].closeCompletion()
+	a.tabs[idx].highlight.Cancel()
 	a.tabs = append(a.tabs[:idx:idx], a.tabs[idx+1:]...)
 	delete(a.ignored, id)
 	a.forgetTab(id)
@@ -320,14 +322,37 @@ type loaded struct {
 	text       string
 	size       int64
 	modTime    int64
+	digest     string
 	encoding   string
 	lineEnding string
 	mixed      bool
 }
 
-// loadFile reads a file in chunks; nil when it looks binary (and
-// allowBinary is false). progress gets the characters read so far.
+// nativeFileService is optional to preserve the chunk interface for existing
+// service implementations and test doubles.
+type nativeFileService interface {
+	LoadText(services.EditorFile, string, bool) (editor.LoadResult, string, error)
+	SaveText(services.EditorFile, string, editor.SaveOptions) (editor.SaveResult, error)
+}
+
+func loadedText(res editor.LoadResult, text string) *loaded {
+	le := "lf"
+	if res.LineEnding == "crlf" {
+		le = "crlf"
+	}
+	return &loaded{text: text, size: res.Size, modTime: res.ModTime, digest: res.Digest, encoding: res.Encoding, lineEnding: le, mixed: res.MixedLineEndings}
+}
+
+// loadFile uses the direct native path where available, keeping compatibility
+// with the older chunk interface. Nil means the file looks binary.
 func (a *App) loadFile(f services.EditorFile, encoding string, allowBinary bool, progress func(int)) (*loaded, error) {
+	if svc, ok := a.Svc.(nativeFileService); ok {
+		res, text, err := svc.LoadText(f, encoding, allowBinary)
+		if err != nil || res.Binary {
+			return nil, err
+		}
+		return loadedText(res, text), nil
+	}
 	res, err := a.Svc.Load(f, encoding, allowBinary)
 	if err != nil {
 		return nil, err
@@ -350,17 +375,16 @@ func (a *App) loadFile(f services.EditorFile, encoding string, allowBinary bool,
 			break
 		}
 	}
-	le := "lf"
-	if res.LineEnding == "crlf" {
-		le = "crlf"
-	}
-	return &loaded{text: sb.String(), size: res.Size, modTime: res.ModTime, encoding: res.Encoding, lineEnding: le, mixed: res.MixedLineEndings}, nil
+	return loadedText(res, sb.String()), nil
 }
 
 // saveChunk is the size of a save chunk (bytes; cut at rune boundaries).
 const saveChunk = 2 << 20
 
 func (a *App) saveFile(f services.EditorFile, text string, opts editor.SaveOptions) (editor.SaveResult, error) {
+	if svc, ok := a.Svc.(nativeFileService); ok {
+		return svc.SaveText(f, text, opts)
+	}
 	id := a.Svc.BeginSave()
 	for len(text) > 0 {
 		n := min(len(text), saveChunk)
@@ -531,7 +555,7 @@ func (a *App) loadInto(id int, encoding string, allowBinary bool) bool {
 		t.Encoding, t.savedEncoding = res.encoding, res.encoding
 		t.LineEnding, t.savedLineEnding = res.lineEnding, res.lineEnding
 		t.Mixed = res.mixed
-		t.modTime, t.size = res.modTime, res.size
+		t.modTime, t.size, t.digest = res.modTime, res.size, res.digest
 		t.Loading = ""
 		a.status = ""
 		if res.mixed {
@@ -583,6 +607,7 @@ type snapshot struct {
 	title, text          string
 	encoding, lineEnding string
 	modTime, size        int64
+	digest               string
 }
 
 func (a *App) snap(id int) (snapshot, bool) {
@@ -599,7 +624,7 @@ func (a *App) snap(id int) (snapshot, bool) {
 				ff := *t.File
 				f = &ff
 			}
-			s = snapshot{f, t.Title, t.ed.Text(), t.Encoding, t.LineEnding, t.modTime, t.size}
+			s = snapshot{file: f, title: t.Title, text: t.ed.Text(), encoding: t.Encoding, lineEnding: t.LineEnding, modTime: t.modTime, size: t.size, digest: t.digest}
 			ok = true
 		}
 	})
@@ -621,10 +646,10 @@ func (a *App) saveTab(id int, force bool) bool {
 	}
 	a.ui(func() { a.status = "Saving " + s.title + "…" })
 	res, err := a.saveFile(*s.file, s.text, editor.SaveOptions{Encoding: s.encoding, LineEnding: s.lineEnding,
-		ExpectedModTime: s.modTime, ExpectedSize: s.size, Force: force})
+		ExpectedExists: true, ExpectedModTime: s.modTime, ExpectedSize: s.size, ExpectedDigest: s.digest, Force: force})
 	a.ui(func() { a.status = "" })
 	if err != nil {
-		if s.file.Kind == "sftp" && strings.Contains(strings.ToLower(err.Error()), "connection of this file is closed") {
+		if s.file.Kind == "sftp" && errors.Is(err, editor.ErrConnectionClosed) {
 			host := s.file.Host
 			if host == "" {
 				host = "the server"
@@ -659,7 +684,7 @@ func (a *App) saveTab(id int, force bool) bool {
 		t.savedText = s.text
 		t.savedEncoding, t.savedLineEnding = s.encoding, s.lineEnding
 		t.Mixed = false
-		t.modTime, t.size = res.ModTime, res.Size
+		t.modTime, t.size, t.digest = res.ModTime, res.Size, res.Digest
 		t.Dirty = t.computeDirty()
 		a.status = "Saved " + displayPath(*s.file)
 		a.updateUnsaved()
@@ -712,7 +737,7 @@ func (a *App) saveTabAs(id int) bool {
 		t.savedText = s.text
 		t.savedEncoding, t.savedLineEnding = s.encoding, s.lineEnding
 		t.Mixed = false
-		t.modTime, t.size = res.ModTime, res.Size
+		t.modTime, t.size, t.digest = res.ModTime, res.Size, res.Digest
 		t.Dirty = t.computeDirty()
 		a.status = "Saved " + p
 		a.updateUnsaved()
@@ -825,7 +850,7 @@ func (a *App) Focused() {
 			a.ui(func() { a.activate(it.id) })
 			if !info.Exists {
 				if a.ask(question{Title: "File deleted on disk", Type: "warning", Message: title + " was deleted or moved by another program.",
-					Detail:  "Keep it open (saving writes it again) or close the tab?",
+					Detail:  "Keep it open (saving will ask before recreating it) or close the tab?",
 					Choices: []Choice{{ID: "keep", Label: "Keep Open", Default: true}, {ID: "close", Label: "Close Tab", Icon: iconClose}}}) == "close" {
 					a.closeTab(it.id)
 				} else {
@@ -938,6 +963,11 @@ func (a *App) RequestClose() {
 				}
 			}
 		}
+		a.ui(func() {
+			for _, t := range a.tabs {
+				t.highlight.Cancel()
+			}
+		})
 		a.Svc.SetUnsaved(false)
 		a.Svc.CloseWindow()
 	})

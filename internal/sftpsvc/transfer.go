@@ -13,13 +13,15 @@ import (
 	"github.com/pkg/sftp"
 
 	"github.com/Suvukaraz/PureTerm/internal/platform"
+	"github.com/Suvukaraz/PureTerm/internal/safesftp"
 )
 
 // TransferOptions mirror the [sftp_browser] transfer preferences.
 type TransferOptions struct {
 	PreserveTimestamps  bool
 	PreservePermissions bool
-	UsePartFiles        bool
+	// UsePartFiles chooses the staging suffix (.part vs .tmp). All transfers stage.
+	UsePartFiles bool
 	// Parallel is the maximum number of files copied at the same time (1-8),
 	// counted across all transfers of all sessions.
 	Parallel int
@@ -150,22 +152,34 @@ func (m *SFTPManager) DownloadWithOptions(sftpID string, remotePaths []string, l
 	if err := os.MkdirAll(localDir, 0o755); err != nil {
 		return err
 	}
+	// All local operations use a rooted filesystem, not unchecked absolute paths.
+	root, err := os.OpenRoot(localDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	errs := &errList{}
 	var jobs []fileJob
 	var dirs []dirMeta
 	for _, rp := range remotePaths {
-		errs.add(planDownload(client, rp, filepath.Join(localDir, path.Base(rp)), &jobs, &dirs, 0))
+		name := path.Base(rp)
+		if err := validateDownloadName(name); err != nil {
+			errs.add(err)
+			continue
+		}
+		errs.add(planDownload(client, root, rp, name, &jobs, &dirs, 0))
 	}
-	m.runJobs(jobs, opts, func(j fileJob) error { return downloadFile(client, j, opts) }, errs)
+	m.runJobs(jobs, opts, func(j fileJob) error { return downloadFile(client, root, j, opts) }, errs)
 	// Deepest folders first, so setting a parent's time is not undone by a child.
 	for i := len(dirs) - 1; i >= 0; i-- {
-		applyLocalMeta(dirs[i].path, dirs[i].fi, opts)
+		errs.add(applyLocalDirMeta(root, dirs[i].path, dirs[i].fi, opts))
 	}
 	return joinErrors(errs.errs)
 }
 
-// planDownload creates the local folders and lists the files to copy.
-func planDownload(client *sftp.Client, remote, local string, jobs *[]fileJob, dirs *[]dirMeta, depth int) error {
+// planDownload creates the local folders and lists the files to copy. Local
+// paths are relative to root, and every server-provided name is one component.
+func planDownload(client *sftp.Client, root *os.Root, remote, local string, jobs *[]fileJob, dirs *[]dirMeta, depth int) error {
 	if depth > maxTransferDepth {
 		return fmt.Errorf("%s: folder nesting too deep", remote)
 	}
@@ -174,10 +188,16 @@ func planDownload(client *sftp.Client, remote, local string, jobs *[]fileJob, di
 		return fmt.Errorf("%s: %w", remote, err)
 	}
 	if !fi.IsDir() {
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%s: not a regular file", remote)
+		}
+		if err := checkDownloadTarget(root, local); err != nil {
+			return err
+		}
 		*jobs = append(*jobs, fileJob{src: remote, dst: local, fi: fi})
 		return nil
 	}
-	if err := os.MkdirAll(local, 0o755); err != nil {
+	if err := ensureDownloadDir(root, local); err != nil {
 		return err
 	}
 	*dirs = append(*dirs, dirMeta{path: local, fi: fi})
@@ -187,54 +207,15 @@ func planDownload(client *sftp.Client, remote, local string, jobs *[]fileJob, di
 	}
 	var errs []string
 	for _, e := range entries {
-		if err := planDownload(client, path.Join(remote, e.Name()), filepath.Join(local, e.Name()), jobs, dirs, depth+1); err != nil {
+		if err := validateDownloadName(e.Name()); err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		if err := planDownload(client, root, path.Join(remote, e.Name()), filepath.Join(local, e.Name()), jobs, dirs, depth+1); err != nil {
 			errs = append(errs, err.Error())
 		}
 	}
 	return joinErrors(errs)
-}
-
-func downloadFile(client *sftp.Client, j fileJob, opts TransferOptions) error {
-	remote, local := j.src, j.dst
-	src, err := client.Open(remote)
-	if err != nil {
-		return fmt.Errorf("%s: %w", remote, err)
-	}
-	defer src.Close()
-
-	target := local
-	if opts.UsePartFiles {
-		target = local + ".part"
-	}
-	dst, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	// *sftp.File implements WriterTo with concurrent reads.
-	if _, err := io.Copy(dst, src); err != nil {
-		_ = dst.Close()
-		_ = os.Remove(target)
-		return fmt.Errorf("%s: %w", remote, err)
-	}
-	if err := dst.Close(); err != nil {
-		return err
-	}
-	if target != local {
-		if err := os.Rename(target, local); err != nil {
-			return err
-		}
-	}
-	applyLocalMeta(local, j.fi, opts)
-	return nil
-}
-
-func applyLocalMeta(local string, fi os.FileInfo, opts TransferOptions) {
-	if opts.PreservePermissions {
-		_ = os.Chmod(local, fi.Mode().Perm())
-	}
-	if opts.PreserveTimestamps {
-		_ = os.Chtimes(local, fi.ModTime(), fi.ModTime())
-	}
 }
 
 // UploadWithOptions uploads local files and folders into remoteDir.
@@ -296,32 +277,30 @@ func uploadFile(client *sftp.Client, j fileJob, opts TransferOptions) error {
 	}
 	defer src.Close()
 
-	target := remote
-	if opts.UsePartFiles {
-		target = remote + ".part"
-	}
-	dst, err := client.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC)
+	// Even when .part files are disabled, never truncate the destination.
+	dst, staged, err := safesftp.CreateTemp(client, remote, stagingSuffix(opts))
 	if err != nil {
 		return fmt.Errorf("%s: %w", remote, err)
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = client.Remove(staged)
+		}
+	}()
 	// *sftp.File implements ReaderFrom with concurrent writes.
 	if _, err := io.Copy(dst, src); err != nil {
 		_ = dst.Close()
-		_ = client.Remove(target)
 		return fmt.Errorf("%s: %w", remote, err)
 	}
 	if err := dst.Close(); err != nil {
 		return err
 	}
-	if target != remote {
-		if err := client.PosixRename(target, remote); err != nil {
-			_ = client.Remove(remote)
-			if err := client.Rename(target, remote); err != nil {
-				return fmt.Errorf("%s: %w", remote, err)
-			}
-		}
+	applyRemoteMeta(client, staged, j.fi, opts)
+	if err := safesftp.Replace(client, staged, remote); err != nil {
+		return fmt.Errorf("%s: %w", remote, err)
 	}
-	applyRemoteMeta(client, remote, j.fi, opts)
+	committed = true
 	return nil
 }
 

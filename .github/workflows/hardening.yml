@@ -1,0 +1,34 @@
+name: Hardening checks
+
+on:
+  pull_request:
+  push:
+    branches: [main, 'claude/**', 'security/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  security-and-fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: System packages for pure-Go VT build
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwayland-dev libx11-dev libx11-xcb-dev libxkbcommon-x11-dev \
+            libgles2-mesa-dev libegl1-mesa-dev libffi-dev libxcursor-dev libvulkan-dev
+      - name: Focused race and regression tests
+        run: go test -race ./internal/session ./internal/editor ./internal/sftpsvc ./internal/safesftp ./internal/gui/pureedit
+      - name: Fuzz parsers and buffers
+        run: |
+          go test ./internal/session -run '^$' -fuzz '^FuzzRingBuffer$' -fuzztime 20s -parallel 2
+          go test ./internal/session -run '^$' -fuzz '^FuzzCWDScannerFragmentation$' -fuzztime 20s -parallel 2
+          go test ./internal/editor -run '^$' -fuzz '^FuzzNormalizeNewlines$' -fuzztime 20s -parallel 2
+      - name: Dependency vulnerability scan (native VT build)
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

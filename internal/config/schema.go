@@ -37,7 +37,7 @@ type GeneralConfig struct {
 	ProtectWithPassword    bool   `toml:"protect_with_password" comment:"Protect with password"`
 	ForceSplit50           bool   `toml:"force_split_50" comment:"Force split tabs to 50%"`
 	HideOnConnect          bool   `toml:"hide_on_connect" comment:"Hide on connection"`
-	AutoAcceptHostKeys     bool   `toml:"auto_accept_host_keys" comment:"Auto-accept or delete unknown or offending SSH keys"`
+	AutoAcceptHostKeys     bool   `toml:"auto_accept_host_keys" comment:"Auto-accept new SSH host keys only (reject changed keys)"`
 	AppendGroupNameToTitle bool   `toml:"append_group_name_to_title" comment:"Automatically append group name to title for new connections"`
 	AllowMultipleInstances bool   `toml:"allow_multiple_instances" comment:"Allow more than one instance to run at the same time"`
 	SortGroupsFirst        bool   `toml:"sort_groups_first" comment:"Sort groups first in tree"`
@@ -178,7 +178,7 @@ type SFTPBrowserConfig struct {
 	ConfirmDelete        bool   `toml:"confirm_delete" comment:"Confirm before deleting"`
 	PreserveTimestamps   bool   `toml:"preserve_timestamps" comment:"Preserve timestamps on transfer"`
 	PreservePermissions  bool   `toml:"preserve_permissions" comment:"Preserve permissions on transfer"`
-	UsePartFiles         bool   `toml:"use_part_files" comment:"Write to temporary .part files and rename when complete"`
+	UsePartFiles         bool   `toml:"use_part_files" comment:"Use .part instead of .tmp for staged transfers (always staged)"`
 	ParallelTransfers    int    `toml:"parallel_transfers" comment:"Number of parallel transfers (1-8)"`
 	DownloadDir          string `toml:"download_dir" comment:"Default download folder (empty = XDG Downloads)"`
 	PollSeconds          int    `toml:"poll_seconds" comment:"Polling interval in seconds (0 = disabled)"`

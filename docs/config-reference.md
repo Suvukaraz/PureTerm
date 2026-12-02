@@ -35,8 +35,8 @@ protect_with_password = false
 force_split_50 = false
 # Hide on connection
 hide_on_connect = false
-# Auto-accept or delete unknown or offending SSH keys
-auto_accept_host_keys = true
+# Auto-accept new SSH host keys only (reject changed keys)
+auto_accept_host_keys = false
 # Automatically append group name to title for new connections
 append_group_name_to_title = true
 # Allow more than one instance to run at the same time
@@ -250,7 +250,7 @@ confirm_delete = true
 preserve_timestamps = true
 # Preserve permissions on transfer
 preserve_permissions = true
-# Write to temporary .part files and rename when complete
+# Use .part instead of .tmp for staged transfers (always staged)
 use_part_files = true
 # Number of parallel transfers (1-8)
 parallel_transfers = 3

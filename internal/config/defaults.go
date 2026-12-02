@@ -20,7 +20,7 @@ func Default() *Config {
 			ProtectWithPassword:    false,
 			ForceSplit50:           false,
 			HideOnConnect:          false,
-			AutoAcceptHostKeys:     true,
+			AutoAcceptHostKeys:     false,
 			AppendGroupNameToTitle: true,
 			AllowMultipleInstances: false,
 			SortGroupsFirst:        true,

@@ -9,7 +9,7 @@ import (
 )
 
 // keepOwner gives tmp the owner of the original file. It reports false when that
-// is not possible, so the caller overwrites the original in place instead.
+// is not possible, so the caller can refuse an unsafe replacement.
 func keepOwner(tmp string, orig fs.FileInfo) bool {
 	st, ok := orig.Sys().(*syscall.Stat_t)
 	if !ok {

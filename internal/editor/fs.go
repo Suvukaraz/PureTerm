@@ -2,6 +2,7 @@ package editor
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -53,14 +54,17 @@ func (LocalFS) ReadFile(path string) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
-// WriteFile writes a temporary file next to the target and renames it over the
-// original, so a failed write never leaves a half-written file. Symlinks are
-// followed (the link stays a link). When the folder is not writable or the
-// owner cannot be kept, the file is overwritten in place instead.
+// WriteFile stages a complete file next to the target before replacing it.
+// Symlinks are followed (the link stays a link). If safe replacement is not
+// possible, return an error rather than truncating the original in place.
 func (LocalFS) WriteFile(path string, data []byte) error {
 	target := path
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		target = resolved
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	} else if info, statErr := os.Lstat(path); statErr == nil && info.Mode()&fs.ModeSymlink != 0 {
+		return fmt.Errorf("cannot safely save through dangling symlink %s", path)
 	}
 	orig, err := os.Stat(target)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -68,12 +72,15 @@ func (LocalFS) WriteFile(path string, data []byte) error {
 	}
 	mode := fs.FileMode(0o644)
 	if orig != nil {
+		if !orig.Mode().IsRegular() {
+			return fmt.Errorf("cannot safely replace non-regular file %s", target)
+		}
 		mode = orig.Mode().Perm()
 	}
 
 	tmp, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+".pureterm-*")
 	if err != nil {
-		return os.WriteFile(target, data, mode)
+		return fmt.Errorf("cannot stage safe save for %s: %w", target, err)
 	}
 	tmpName := tmp.Name()
 	ok := false
@@ -97,10 +104,10 @@ func (LocalFS) WriteFile(path string, data []byte) error {
 		return err
 	}
 	if orig != nil && !keepOwner(tmpName, orig) {
-		return os.WriteFile(target, data, mode)
+		return fmt.Errorf("cannot preserve owner when safely saving %s", target)
 	}
 	if err := os.Rename(tmpName, target); err != nil {
-		return os.WriteFile(target, data, mode)
+		return fmt.Errorf("cannot safely replace %s: %w", target, err)
 	}
 	ok = true
 	return nil

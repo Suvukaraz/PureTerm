@@ -36,10 +36,12 @@ type Tab struct {
 	LanguageID                  string
 	Highlight                   bool
 	modTime, size               int64
+	digest                      string
 	Loading                     string
 
 	lexer     chroma.Lexer
 	retoken   bool
+	highlight highlightWorker[[]syntax.Token]
 	refreshAt time.Time
 	dirtyAt   time.Time
 	drawn     bool
@@ -185,17 +187,27 @@ func (t *Tab) layout(gtx layout.Context, sh *text.Shaper, th *gtk.Theme) (change
 			}
 		}
 	}
+	// Invalidate older jobs before accepting results from the worker.
 	if t.retoken {
+		t.retoken = false
+		if t.Highlight && t.lexer != nil {
+			t.highlight.Request()
+		} else {
+			t.highlight.Cancel()
+			t.tokens = nil
+			t.ed.SetSyntaxTokens()
+		}
+	}
+	if tokens, ok := t.highlight.Poll(); ok {
+		t.tokens = tokens
+		t.ed.SetSyntaxTokens(tokens...)
+	}
+	if t.highlight.Ready() {
 		if gtx.Now.Before(t.refreshAt) {
 			gtx.Execute(op.InvalidateCmd{At: t.refreshAt})
 		} else {
-			t.retoken = false
-			if t.Highlight && t.lexer != nil {
-				t.tokens = codeedit.Tokens(t.lexer, t.ed.Text())
-			} else {
-				t.tokens = nil
-			}
-			t.ed.SetSyntaxTokens(t.tokens...)
+			lexer, snapshot := t.lexer, t.ed.Text()
+			t.highlight.Start(func() []syntax.Token { return codeedit.Tokens(lexer, snapshot) }, t.invalidate)
 		}
 	}
 	// gvcode measures the gutter from the previous frame's layout: the first

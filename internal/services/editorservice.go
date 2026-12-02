@@ -331,6 +331,23 @@ func (es *EditorService) Stat(f EditorFile) (editor.FileInfo, error) {
 	return fsys.Stat(f.Path)
 }
 
+// LoadText and SaveText are the native editor path, without intermediate chunks.
+func (es *EditorService) LoadText(f EditorFile, encoding string, allowBinary bool) (editor.LoadResult, string, error) {
+	fsys, err := es.fsFor(f)
+	if err != nil {
+		return editor.LoadResult{}, "", err
+	}
+	return es.files.LoadText(fsys, f.Path, encoding, allowBinary)
+}
+
+func (es *EditorService) SaveText(f EditorFile, text string, opts editor.SaveOptions) (editor.SaveResult, error) {
+	fsys, err := es.fsFor(f)
+	if err != nil {
+		return editor.SaveResult{}, err
+	}
+	return es.files.SaveText(fsys, f.Path, text, opts)
+}
+
 // Load reads a file; encoding "" detects it. Binary-looking files are only
 // loaded with allowBinary. The text is then fetched with ReadChunk.
 func (es *EditorService) Load(f EditorFile, encoding string, allowBinary bool) (editor.LoadResult, error) {

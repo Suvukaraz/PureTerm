@@ -71,13 +71,13 @@ The script automatically detects your distribution, installs the `.deb` package 
 Command-line options can be passed after `sh -s --`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Suvukaraz/PureTerm/main/install.sh | sh -s -- --version 2.1.4
+curl -fsSL https://raw.githubusercontent.com/Suvukaraz/PureTerm/main/install.sh | sh -s -- --version 2.1.5
 curl -fsSL https://raw.githubusercontent.com/Suvukaraz/PureTerm/main/install.sh | sh -s -- --uninstall
 ```
 
 ### Windows 10 (1809) or later
 
-Download and run `pureterm_2.1.4_windows_amd64_setup.exe` from the [Releases page](https://github.com/Suvukaraz/PureTerm/releases/latest).
+Download and run `pureterm_2.1.5_windows_amd64_setup.exe` from the [Releases page](https://github.com/Suvukaraz/PureTerm/releases/latest).
 
 The installer sets up PureTerm in `C:\Program Files\PureTerm` and creates Start menu and desktop shortcuts. PureEdit can also be installed (`pureedit.exe`, with its own taskbar identity and "Open with" context menu entry). *Note: The installer is not code-signed yet, so Windows SmartScreen will ask for confirmation on the first start.*
 
@@ -87,9 +87,9 @@ All packages and their checksums (`SHA256SUMS`) are available on the [Releases p
 
 | File | Description |
 |---|---|
-| `pureterm_2.1.4_amd64.deb` | Debian/Ubuntu package with PureTerm and PureEdit |
-| `pureterm_2.1.4_linux_amd64.tar.gz` | Portable archive for other Linux distributions (used by `install.sh`) |
-| `pureterm_2.1.4_windows_amd64_setup.exe` | Windows installer |
+| `pureterm_2.1.5_amd64.deb` | Debian/Ubuntu package with PureTerm and PureEdit |
+| `pureterm_2.1.5_linux_amd64.tar.gz` | Portable archive for other Linux distributions (used by `install.sh`) |
+| `pureterm_2.1.5_windows_amd64_setup.exe` | Windows installer |
 
 *Linux runtime requirements:* glibc 2.34 or newer, along with EGL, Wayland, X11 and xkbcommon libraries.
 
@@ -145,7 +145,7 @@ sudo apt install libwayland-dev libx11-dev libx11-xcb-dev libxkbcommon-x11-dev l
 go build -o bin/pureterm ./cmd/pureterm
 ```
 
-Gio and gvcode are vendored with custom enhancements in `third_party/` (see `third_party/gio/PURETERM.md`): file manager drag-and-drop on X11 and Wayland, per-window application IDs and icons, and smooth window activation.
+Gio and gvcode are vendored with custom enhancements in `third_party/` (see [upstream provenance and update procedure](third_party/UPSTREAM.md) and [Gio-specific changes](third_party/gio/PURETERM.md)): file manager drag-and-drop on X11 and Wayland, per-window application IDs and icons, and smooth window activation.
 
 ### Ghostty Terminal Core Build
 

@@ -4,6 +4,7 @@ package codeedit
 
 import (
 	"image/color"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/alecthomas/chroma/v2"
@@ -76,11 +77,18 @@ func Lexer(filename string) chroma.Lexer {
 	return chroma.Coalesce(l)
 }
 
+// Chroma's registered lexers and the app's custom lexers are shared across
+// tabs. Keep calls serialized, including iteration, for lexer implementations
+// that do not promise concurrent use.
+var tokensMu sync.Mutex
+
 // Tokens highlights text with lexer. Offsets are in runes, as gvcode expects.
 func Tokens(lexer chroma.Lexer, text string) []syntax.Token {
 	if lexer == nil {
 		return nil
 	}
+	tokensMu.Lock()
+	defer tokensMu.Unlock()
 	it, err := lexer.Tokenise(nil, text)
 	if err != nil {
 		return nil

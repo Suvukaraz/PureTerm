@@ -47,6 +47,11 @@ func ask(ctx context.Context, p Prompter, req PromptRequest) (PromptResponse, er
 	if p == nil {
 		return PromptResponse{Cancelled: true}, ErrPromptCancelled
 	}
+	resume, ok := pausePrompt(ctx)
+	if !ok {
+		return PromptResponse{Cancelled: true}, errHandshakeTimeout
+	}
+	defer resume()
 	resp, err := p.Prompt(ctx, req)
 	if err != nil {
 		return PromptResponse{Cancelled: true}, err

@@ -218,7 +218,7 @@ func (d *Dialog) mainBehaviour(th *gtk.Theme) layout.Widget {
 		form.Col(
 			f.Check(&g.ForceSplit50, "Force split tabs to 50%", false),
 			f.Check(&g.HideOnConnect, "Hide on connection", false),
-			f.Check(&g.AutoAcceptHostKeys, "Auto-accept or delete unknown or offending SSH keys", false),
+			f.Check(&g.AutoAcceptHostKeys, "Auto-accept new SSH host keys only (reject changed keys)", false),
 			f.Check(&g.AppendGroupNameToTitle, "Automatically append group name to title for new connections", false),
 			f.Check(&g.SortGroupsFirst, "Sort groups first in the connection tree", false),
 		),
@@ -569,7 +569,7 @@ func (d *Dialog) termFiles(th *gtk.Theme) layout.Widget {
 		f.Frame("Transfers", form.Col(
 			f.Check(&s.PreserveTimestamps, "Preserve timestamps", false),
 			f.Check(&s.PreservePermissions, "Preserve permissions", false),
-			f.Check(&s.UsePartFiles, "Write to temporary .part files and rename when complete", false),
+			f.Check(&s.UsePartFiles, "Use .part instead of .tmp for staged transfers (always staged)", false),
 			form.Row(lbl("Parallel transfers:"), f.Spin(&s.ParallelTransfers, 1, 8, 1, false)),
 			form.Row(lbl("Default download folder:"), f.File(&s.DownloadDir, "Choose Default Download Folder", true, false),
 				f.Entry(&s.DownloadDir, form.EntryOpts{Placeholder: "(empty = system Downloads folder)"})),

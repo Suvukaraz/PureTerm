@@ -72,10 +72,8 @@ func (r *RingBuffer) Bytes() []byte {
 	defer r.mu.RUnlock()
 
 	out := make([]byte, r.size)
-	cap := len(r.buf)
-	for i := 0; i < r.size; i++ {
-		out[i] = r.buf[(r.start+i)%cap]
-	}
+	first := copy(out, r.buf[r.start:])
+	copy(out[first:], r.buf[:r.size-first])
 	return out
 }
 
@@ -98,16 +96,24 @@ type Stream struct {
 	// Track bytes per seq for ack calculation
 	seqBytes map[uint64]int
 
-	listenersMu    sync.RWMutex
+	// Listener registration, ring writes and queue insertion share mu.
 	listeners      map[int]*streamListener
 	nextListenerID int
+	deliveries     []streamDelivery
+	dispatching    bool
 
 	written uint64 // total bytes written to the ring (guarded by mu)
 }
 
 type streamListener struct {
-	fn     func([]byte)
-	minEnd uint64 // only chunks ending after this offset are delivered
+	fn      func([]byte)
+	removed atomic.Bool
+}
+
+type streamDelivery struct {
+	data      []byte
+	listeners []*streamListener
+	done      chan struct{}
 }
 
 func NewStream(tmpID string, sink Sink) *Stream {
@@ -123,16 +129,15 @@ func NewStream(tmpID string, sink Sink) *Stream {
 	return s
 }
 
-// AddListener registers a callback that receives incoming stream bytes.
+// AddListener registers a callback that receives subsequent incoming bytes.
+// Callbacks may remove or register listeners, but must not synchronously call
+// Write on this same Stream (a write waits for its ordered delivery).
 func (s *Stream) AddListener(fn func([]byte)) int {
-	s.listenersMu.Lock()
-	defer s.listenersMu.Unlock()
 	s.mu.Lock()
-	end := s.written
-	s.mu.Unlock()
+	defer s.mu.Unlock()
 	id := s.nextListenerID
 	s.nextListenerID++
-	s.listeners[id] = &streamListener{fn: fn, minEnd: end}
+	s.listeners[id] = &streamListener{fn: fn}
 	return id
 }
 
@@ -143,48 +148,76 @@ func (s *Stream) Mark() uint64 {
 	return s.written
 }
 
-// AddListenerFrom registers a listener and first replays everything written since
-// mark (as far as the ring buffer still holds it). No chunk is delivered twice or lost.
+// AddListenerFrom registers a listener and queues the retained backlog before
+// any future chunks for that listener. If a dispatcher is already active,
+// replay is asynchronous; otherwise it is delivered before returning.
 func (s *Stream) AddListenerFrom(fn func([]byte), mark uint64) int {
-	s.listenersMu.Lock()
-	defer s.listenersMu.Unlock()
-
 	s.mu.Lock()
-	end := s.written
 	var backlog []byte
-	if end > mark {
+	if s.written > mark {
 		all := s.ring.Bytes()
-		n := end - mark
-		if n > uint64(len(all)) {
-			n = uint64(len(all))
-		}
+		n := min(s.written-mark, uint64(len(all)))
 		backlog = all[len(all)-int(n):]
 	}
-	s.mu.Unlock()
-
 	id := s.nextListenerID
 	s.nextListenerID++
-	s.listeners[id] = &streamListener{fn: fn, minEnd: end}
-	if len(backlog) > 0 {
-		fn(backlog)
+	l := &streamListener{fn: fn}
+	s.listeners[id] = l
+	owner := false
+	if len(backlog) != 0 {
+		owner = s.enqueueLocked(streamDelivery{data: backlog, listeners: []*streamListener{l}})
+	}
+	s.mu.Unlock()
+	if owner {
+		s.dispatch()
 	}
 	return id
 }
 
-// RemoveListener unregisters a listener.
+// RemoveListener prevents future delivery. A callback already in flight may
+// finish; it is safe for callbacks to remove themselves.
 func (s *Stream) RemoveListener(id int) {
-	s.listenersMu.Lock()
-	defer s.listenersMu.Unlock()
-	delete(s.listeners, id)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if l := s.listeners[id]; l != nil {
+		l.removed.Store(true)
+		delete(s.listeners, id)
+	}
 }
 
-// notifyListeners invokes registered stream listeners for a chunk ending at end.
-func (s *Stream) notifyListeners(p []byte, end uint64) {
-	s.listenersMu.RLock()
-	defer s.listenersMu.RUnlock()
-	for _, l := range s.listeners {
-		if end > l.minEnd {
-			l.fn(p)
+// enqueueLocked elects exactly one dispatcher. Queue order is ring order.
+func (s *Stream) enqueueLocked(d streamDelivery) bool {
+	s.deliveries = append(s.deliveries, d)
+	if s.dispatching {
+		return false
+	}
+	s.dispatching = true
+	return true
+}
+
+// dispatch invokes callbacks without holding a stream mutex. Concurrent
+// writers wait for their own delivery, bounding queued data by the number of
+// in-flight writes rather than the speed of the producer.
+func (s *Stream) dispatch() {
+	for {
+		s.mu.Lock()
+		if len(s.deliveries) == 0 {
+			s.deliveries = nil
+			s.dispatching = false
+			s.mu.Unlock()
+			return
+		}
+		d := s.deliveries[0]
+		s.deliveries[0] = streamDelivery{}
+		s.deliveries = s.deliveries[1:]
+		s.mu.Unlock()
+		for _, l := range d.listeners {
+			if !l.removed.Load() {
+				l.fn(d.data)
+			}
+		}
+		if d.done != nil {
+			close(d.done)
 		}
 	}
 }
@@ -196,9 +229,8 @@ func (s *Stream) Write(p []byte) (int, error) {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if s.closed {
+		s.mu.Unlock()
 		return 0, nil
 	}
 
@@ -208,6 +240,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 	}
 
 	if s.closed {
+		s.mu.Unlock()
 		return 0, nil
 	}
 
@@ -215,20 +248,23 @@ func (s *Stream) Write(p []byte) (int, error) {
 	// sequence numbers always agree (no duplicated or lost output on replay).
 	s.ring.Write(p)
 	s.written += uint64(len(p))
-	end := s.written
+	var done chan struct{}
+	owner := false
+	if len(s.listeners) != 0 {
+		listeners := make([]*streamListener, 0, len(s.listeners))
+		for _, l := range s.listeners {
+			listeners = append(listeners, l)
+		}
+		done = make(chan struct{})
+		owner = s.enqueueLocked(streamDelivery{data: p, listeners: listeners, done: done})
+	}
 	// Detached (native GUIs read through listeners): nothing is batched for
 	// the GUI; Attach replays the ring buffer instead.
 	if s.attached {
 		s.pending = append(s.pending, p...)
 	}
 
-	// Notify listeners (expect engine, loggers, idle timers) outside s.mu.
-	s.mu.Unlock()
-	s.notifyListeners(p, end)
-	s.mu.Lock()
-	if s.closed {
-		return len(p), nil
-	}
+	// Keep batching and ring order consistent, then deliver outside mu.
 
 	// If pending batch reached 64 KiB, flush immediately
 	if len(s.pending) >= BatchSize {
@@ -249,6 +285,12 @@ func (s *Stream) Write(p []byte) (int, error) {
 		}
 	}
 
+	s.mu.Unlock()
+	if owner {
+		s.dispatch()
+	} else if done != nil {
+		<-done
+	}
 	return len(p), nil
 }
 

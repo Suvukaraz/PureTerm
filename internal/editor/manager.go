@@ -1,6 +1,8 @@
 package editor
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
@@ -18,6 +20,7 @@ type LoadResult struct {
 	LoadID           string `json:"loadId"`
 	Size             int64  `json:"size"`
 	ModTime          int64  `json:"modTime"`
+	Digest           string `json:"digest,omitempty"` // SHA-256 of original bytes
 	Encoding         string `json:"encoding"`
 	LineEnding       string `json:"lineEnding"`
 	MixedLineEndings bool   `json:"mixedLineEndings"`
@@ -36,10 +39,13 @@ type Chunk struct {
 type SaveOptions struct {
 	Encoding   string `json:"encoding"`
 	LineEnding string `json:"lineEnding"`
-	// ExpectedModTime/ExpectedSize are what the file had when it was loaded or last
-	// saved (0/0 for a new file). A different state on disk is a conflict.
-	ExpectedModTime int64 `json:"expectedModTime"`
-	ExpectedSize    int64 `json:"expectedSize"`
+	// ExpectedExists explicitly distinguishes an existing empty file dated at
+	// the Unix epoch from a new file. Legacy callers may still supply a nonzero
+	// ExpectedModTime. ExpectedDigest checks even same-size, same-time edits.
+	ExpectedExists  bool   `json:"expectedExists"`
+	ExpectedModTime int64  `json:"expectedModTime"`
+	ExpectedSize    int64  `json:"expectedSize"`
+	ExpectedDigest  string `json:"expectedDigest,omitempty"`
 	// Force writes even when the file changed on disk.
 	Force bool `json:"force"`
 }
@@ -47,9 +53,10 @@ type SaveOptions struct {
 // SaveResult is the outcome of CommitSave.
 type SaveResult struct {
 	// Conflict: the file was changed elsewhere since it was loaded; nothing was written.
-	Conflict bool  `json:"conflict"`
-	Size     int64 `json:"size"`
-	ModTime  int64 `json:"modTime"`
+	Conflict bool   `json:"conflict"`
+	Size     int64  `json:"size"`
+	ModTime  int64  `json:"modTime"`
+	Digest   string `json:"digest,omitempty"`
 }
 
 type pendingLoad struct {
@@ -61,6 +68,7 @@ type pendingLoad struct {
 // between BeginSave and CommitSave.
 type Manager struct {
 	mu     sync.Mutex
+	saveMu sync.Mutex // serialize conflict check + write within this manager
 	nextID uint64
 	loads  map[string]*pendingLoad
 	saves  map[string]*strings.Builder
@@ -75,36 +83,56 @@ func (m *Manager) newID() string {
 	return strconv.FormatUint(m.nextID, 10)
 }
 
-// Load reads and decodes path. enc "" detects the encoding.
-func (m *Manager) Load(fsys FS, path, enc string, allowBinary bool) (LoadResult, error) {
+func digest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// LoadText is the native, direct path: no intermediate manager buffer or
+// reassembly of chunks. It still loads the whole document for the editor.
+func (m *Manager) LoadText(fsys FS, path, enc string, allowBinary bool) (LoadResult, string, error) {
 	info, err := fsys.Stat(path)
 	if err != nil {
-		return LoadResult{}, err
+		return LoadResult{}, "", err
 	}
 	if !info.Exists {
-		return LoadResult{}, fmt.Errorf("%s does not exist", path)
+		return LoadResult{}, "", fmt.Errorf("%s does not exist", path)
 	}
 	if info.IsDir {
-		return LoadResult{}, fmt.Errorf("%s is a folder", path)
+		return LoadResult{}, "", fmt.Errorf("%s is a folder", path)
 	}
 	raw, err := fsys.ReadFile(path)
 	if err != nil {
-		return LoadResult{}, err
+		return LoadResult{}, "", err
+	}
+	after, err := fsys.Stat(path)
+	if err != nil {
+		return LoadResult{}, "", err
+	}
+	if !after.Exists || after.IsDir || after.ModTime != info.ModTime || after.Size != info.Size || int64(len(raw)) != after.Size {
+		return LoadResult{}, "", fmt.Errorf("%s changed while being read; reload it", path)
 	}
 	res := LoadResult{Size: int64(len(raw)), ModTime: info.ModTime}
 	if !allowBinary && LooksBinary(raw) {
 		res.Binary = true
-		return res, nil
+		return res, "", nil
 	}
+	res.Digest = digest(raw)
 	text, usedEnc, err := Decode(raw, enc)
 	if err != nil {
-		return LoadResult{}, err
+		return LoadResult{}, "", err
 	}
-	raw = nil
 	res.Encoding = usedEnc
 	res.LineEnding, res.MixedLineEndings = DetectLineEnding(text)
-	text = NormalizeNewlines(text)
+	return res, NormalizeNewlines(text), nil
+}
 
+// Load retains the chunk interface for existing callers and tests.
+func (m *Manager) Load(fsys FS, path, enc string, allowBinary bool) (LoadResult, error) {
+	res, text, err := m.LoadText(fsys, path, enc, allowBinary)
+	if err != nil || res.Binary {
+		return res, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	res.LoadID = m.newID()
@@ -167,8 +195,7 @@ func (m *Manager) Discard(id string) {
 	delete(m.saves, id)
 }
 
-// CommitSave encodes the collected text and writes it to path, unless the file
-// was changed elsewhere (see SaveOptions). The save buffer is released either way.
+// CommitSave consumes the legacy buffer and delegates to the direct path.
 func (m *Manager) CommitSave(saveID string, fsys FS, path string, opts SaveOptions) (SaveResult, error) {
 	m.mu.Lock()
 	b, ok := m.saves[saveID]
@@ -177,24 +204,41 @@ func (m *Manager) CommitSave(saveID string, fsys FS, path string, opts SaveOptio
 	if !ok {
 		return SaveResult{}, errors.New("unknown save")
 	}
+	return m.SaveText(fsys, path, b.String(), opts)
+}
 
+// SaveText avoids copying the native editor's complete text into a chunk
+// builder. The check and write are serialized among this manager's saves;
+// other processes can still change a file between the check and replacement.
+func (m *Manager) SaveText(fsys FS, path, text string, opts SaveOptions) (SaveResult, error) {
+	if opts.Encoding != "" && !ValidEncoding(opts.Encoding) {
+		return SaveResult{}, fmt.Errorf("unsupported encoding %q", opts.Encoding)
+	}
+	data, err := Encode(text, opts.Encoding, opts.LineEnding)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
 	if !opts.Force {
 		cur, err := fsys.Stat(path)
 		if err != nil {
 			return SaveResult{}, err
 		}
-		existed := opts.ExpectedModTime != 0
-		if cur.Exists && (!existed || cur.ModTime != opts.ExpectedModTime || cur.Size != opts.ExpectedSize) {
-			return SaveResult{Conflict: true, Size: cur.Size, ModTime: cur.ModTime}, nil
+		existed := opts.ExpectedExists || opts.ExpectedModTime != 0 || opts.ExpectedDigest != ""
+		conflict := SaveResult{Conflict: true, Size: cur.Size, ModTime: cur.ModTime}
+		if cur.Exists != existed || cur.IsDir || (existed && (cur.ModTime != opts.ExpectedModTime || cur.Size != opts.ExpectedSize)) {
+			return conflict, nil
 		}
-	}
-
-	if opts.Encoding != "" && !ValidEncoding(opts.Encoding) {
-		return SaveResult{}, fmt.Errorf("unsupported encoding %q", opts.Encoding)
-	}
-	data, err := Encode(b.String(), opts.Encoding, opts.LineEnding)
-	if err != nil {
-		return SaveResult{}, err
+		if existed && opts.ExpectedDigest != "" {
+			raw, err := fsys.ReadFile(path)
+			if err != nil {
+				return SaveResult{}, err
+			}
+			if digest(raw) != opts.ExpectedDigest {
+				return conflict, nil
+			}
+		}
 	}
 	if err := fsys.WriteFile(path, data); err != nil {
 		return SaveResult{}, err
@@ -203,5 +247,5 @@ func (m *Manager) CommitSave(saveID string, fsys FS, path string, opts SaveOptio
 	if err != nil {
 		return SaveResult{}, err
 	}
-	return SaveResult{Size: info.Size, ModTime: info.ModTime}, nil
+	return SaveResult{Size: info.Size, ModTime: info.ModTime, Digest: digest(data)}, nil
 }

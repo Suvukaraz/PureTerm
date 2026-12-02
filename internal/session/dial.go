@@ -2,9 +2,11 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/Suvukaraz/PureTerm/internal/config"
@@ -24,6 +26,9 @@ type DialOptions struct {
 	Jump          config.ProxyJumpConfig
 	JumpPassword  string
 	GlobalNetwork config.NetworkConfig
+	// JumpHostKeyCallback uses the same trust policy as the target session.
+	// A nil callback requires an already trusted jump host.
+	JumpHostKeyCallback ssh.HostKeyCallback
 }
 
 // DialTransport connects to the remote host using direct TCP, SOCKS5, or SSH jump host.
@@ -124,22 +129,83 @@ func DialTransport(ctx context.Context, opts DialOptions) (net.Conn, error) {
 			authMethods = append(authMethods, ssh.Password(opts.JumpPassword))
 		}
 
+		callback := opts.JumpHostKeyCallback
+		jumpTimeout := opts.Timeout
+		if jumpTimeout <= 0 {
+			jumpTimeout = 40 * time.Second
+		}
+		if callback == nil {
+			// Non-interactive callers must not block indefinitely in a handshake.
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, jumpTimeout)
+			defer cancel()
+			// Callers without interactive host-key support (e.g. Telnet) must
+			// establish trust separately, never bypass it.
+			hkm := NewHostKeyManager("", false, nil)
+			callback = hkm.HostKeyCallbackContext(ctx)
+		}
 		jumpCfg := &ssh.ClientConfig{
 			User:            jumpUser,
 			Auth:            authMethods,
-			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-			Timeout:         opts.Timeout,
+			HostKeyCallback: callback,
 		}
 
 		jumpAddr := net.JoinHostPort(jumpHost, strconv.Itoa(jumpPort))
-		jumpClient, err := ssh.Dial(network, jumpAddr, jumpCfg)
+		raw, err := dialer.DialContext(ctx, network, jumpAddr)
 		if err != nil {
 			return nil, fmt.Errorf("failed to dial jump host %s: %w", jumpAddr, err)
 		}
-
-		return jumpClient.Dial(network, targetAddr)
+		// A cancelled connection attempt must also interrupt the SSH handshake
+		// and channel open. The callback may legitimately wait for a dialog.
+		stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
+		defer stop()
+		stopHandshake := startHandshake(ctx, raw, jumpTimeout)
+		conn, chans, reqs, err := ssh.NewClientConn(raw, jumpAddr, jumpCfg)
+		timedOut := stopHandshake()
+		if err != nil || timedOut {
+			_ = raw.Close()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if timedOut {
+				return nil, fmt.Errorf("jump host %s: %w", jumpAddr, errHandshakeTimeout)
+			}
+			return nil, fmt.Errorf("jump host %s handshake: %w", jumpAddr, err)
+		}
+		jumpClient := ssh.NewClient(conn, chans, reqs)
+		channelCtx, cancelChannel := context.WithTimeout(ctx, jumpTimeout)
+		defer cancelChannel()
+		channel, err := jumpClient.DialContext(channelCtx, network, targetAddr)
+		if err != nil {
+			_ = jumpClient.Close()
+			return nil, fmt.Errorf("jump host %s to %s: %w", jumpAddr, targetAddr, err)
+		}
+		if !stop() || ctx.Err() != nil {
+			_ = jumpClient.Close()
+			return nil, ctx.Err()
+		}
+		return &jumpConn{Conn: channel, client: jumpClient}, nil
 
 	default:
 		return dialer.DialContext(ctx, network, targetAddr)
 	}
+}
+
+// jumpConn owns both the forwarded channel and the underlying SSH client.
+// Closing the target connection must release the complete jump transport.
+type jumpConn struct {
+	net.Conn
+	client interface{ Close() error }
+	once   sync.Once
+	err    error
+}
+
+func (c *jumpConn) Close() error {
+	c.once.Do(func() {
+		// Close the underlying transport first to unblock a stuck channel close.
+		clientErr := c.client.Close()
+		channelErr := c.Conn.Close()
+		c.err = errors.Join(clientErr, channelErr)
+	})
+	return c.err
 }

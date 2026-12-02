@@ -134,9 +134,12 @@ func BenchmarkStreamThroughput(t *testing.B) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Acknowledge periodically to avoid blocking benchmark
+		// Acknowledge periodically to avoid blocking benchmark.
 		if i%10 == 0 {
-			stream.Ack(stream.seq)
+			stream.mu.Lock()
+			seq := stream.seq
+			stream.mu.Unlock()
+			stream.Ack(seq)
 		}
 	}
 }

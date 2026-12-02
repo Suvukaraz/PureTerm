@@ -30,6 +30,9 @@ func (c *cwdScanner) Scan(data []byte) string {
 	for {
 		start := bytes.Index(buf, []byte("\x1b]"))
 		if start < 0 {
+			if len(buf) > 0 && buf[len(buf)-1] == 0x1b {
+				c.pending = []byte{0x1b}
+			}
 			return cwd
 		}
 		body := buf[start+2:]

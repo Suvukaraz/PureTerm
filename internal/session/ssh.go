@@ -151,6 +151,7 @@ func (s *SSHSession) Start() error {
 }
 
 func (s *SSHSession) connect(ctx context.Context, gen, cols, rows int) error {
+	ctx = withHandshakeBudget(ctx)
 	port := s.conn.Port
 	if port <= 0 {
 		port = 22
@@ -218,17 +219,19 @@ func (s *SSHSession) connect(ctx context.Context, gen, cols, rows int) error {
 		timeout = 40 * time.Second
 	}
 
+	hkm := NewHostKeyManager("", s.autoAccept, s.emitter).WithPrompter(s.prompter, s.tmpID)
 	netConn, err := DialTransport(ctx, DialOptions{
-		NetworkMode:   s.conn.Network.Mode,
-		Host:          s.conn.Host,
-		Port:          port,
-		Timeout:       timeout,
-		IPVersion:     s.conn.SSH.IPVersion,
-		Socks:         s.conn.Network.Socks,
-		SocksPassword: s.socksPassword,
-		Jump:          s.conn.Network.Jump,
-		JumpPassword:  s.jumpPassword,
-		GlobalNetwork: s.globalNet,
+		NetworkMode:         s.conn.Network.Mode,
+		Host:                s.conn.Host,
+		Port:                port,
+		Timeout:             timeout,
+		IPVersion:           s.conn.SSH.IPVersion,
+		Socks:               s.conn.Network.Socks,
+		SocksPassword:       s.socksPassword,
+		Jump:                s.conn.Network.Jump,
+		JumpPassword:        s.jumpPassword,
+		GlobalNetwork:       s.globalNet,
+		JumpHostKeyCallback: hkm.HostKeyCallbackContext(ctx),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to connect to %s:%d: %w", s.conn.Host, port, err)
@@ -238,21 +241,23 @@ func (s *SSHSession) connect(ctx context.Context, gen, cols, rows int) error {
 	stopWatch := context.AfterFunc(ctx, func() { _ = netConn.Close() })
 	defer stopWatch()
 
-	hkm := NewHostKeyManager("", s.autoAccept, s.emitter).WithPrompter(s.prompter, s.tmpID)
 	targetAddr := net.JoinHostPort(s.conn.Host, strconv.Itoa(port))
 	sshConfig := &ssh.ClientConfig{
 		User:            user,
 		Auth:            authMethods,
 		HostKeyCallback: hkm.HostKeyCallbackContext(ctx),
-		// No handshake timeout: it may wait for dialogs (host key, password).
-		// The TCP connect itself is bounded by the dialer timeout.
 	}
 
+	stopHandshake := startHandshake(ctx, netConn, timeout)
 	clientConn, chans, reqs, err := ssh.NewClientConn(netConn, targetAddr, sshConfig)
-	if err != nil {
+	timedOut := stopHandshake()
+	if err != nil || timedOut {
 		_ = netConn.Close()
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if timedOut {
+			return fmt.Errorf("%s: %w", targetAddr, errHandshakeTimeout)
 		}
 		return fmt.Errorf("SSH handshake failed: %w", err)
 	}

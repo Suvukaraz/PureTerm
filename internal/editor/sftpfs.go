@@ -1,15 +1,15 @@
 package editor
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net"
-	"os"
 	"path"
+	"strings"
 
+	"github.com/Suvukaraz/PureTerm/internal/safesftp"
 	"github.com/pkg/sftp"
 )
 
@@ -54,28 +54,44 @@ func (s SFTPFS) ReadFile(p string) ([]byte, error) {
 	return data, remoteErr(err)
 }
 
-// WriteFile writes a temporary file next to the target and renames it over the
-// original (posix-rename). Symlinks, files whose owner would change and servers
-// without posix-rename get the file overwritten in place instead.
+// WriteFile stages the complete content before replacing the target. It never
+// truncates an existing file as a fallback. Remote symlinks are resolved before
+// staging so that the link itself is preserved.
 func (s SFTPFS) WriteFile(p string, data []byte) error {
 	return remoteErr(s.writeFile(p, data))
 }
 
 func (s SFTPFS) writeFile(p string, data []byte) error {
 	orig, err := s.Client.Lstat(p)
+	for depth := 0; err == nil && orig.Mode()&fs.ModeSymlink != 0; depth++ {
+		if depth >= 40 {
+			return fmt.Errorf("too many symlinks resolving %s", p)
+		}
+		target, linkErr := s.Client.ReadLink(p)
+		if linkErr != nil {
+			return linkErr
+		}
+		if !path.IsAbs(target) {
+			if i := strings.LastIndexByte(p, '/'); i >= 0 {
+				target = p[:i+1] + target
+			}
+		}
+		p = target
+		orig, err = s.Client.Lstat(p)
+		if err != nil {
+			return fmt.Errorf("cannot safely resolve symlink target %s: %w", p, err)
+		}
+	}
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if orig != nil && orig.Mode()&fs.ModeSymlink != 0 {
-		return s.writeInPlace(p, data)
+	if orig != nil && !orig.Mode().IsRegular() {
+		return fmt.Errorf("cannot safely replace non-regular remote file %s", p)
 	}
 
-	var suffix [6]byte
-	_, _ = rand.Read(suffix[:])
-	tmpName := path.Join(path.Dir(p), "."+path.Base(p)+".pureterm-"+hex.EncodeToString(suffix[:]))
-	tmp, err := s.Client.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	tmp, tmpName, err := safesftp.CreateTemp(s.Client, p, ".tmp")
 	if err != nil {
-		return s.writeInPlace(p, data)
+		return fmt.Errorf("cannot stage safe save for %s: %w", p, err)
 	}
 	ok := false
 	defer func() {
@@ -98,10 +114,10 @@ func (s SFTPFS) writeFile(p string, data []byte) error {
 		return err
 	}
 	if orig != nil && !s.sameOwner(orig, tmpName) {
-		return s.writeInPlace(p, data)
+		return fmt.Errorf("cannot preserve owner when safely saving %s", p)
 	}
-	if err := s.Client.PosixRename(tmpName, p); err != nil {
-		return s.writeInPlace(p, data)
+	if err := safesftp.Replace(s.Client, tmpName, p); err != nil {
+		return fmt.Errorf("cannot safely replace %s: %w", p, err)
 	}
 	ok = true
 	return nil
@@ -125,16 +141,4 @@ func (s SFTPFS) sameOwner(orig fs.FileInfo, tmp string) bool {
 		return true
 	}
 	return s.Client.Chown(tmp, int(o.UID), int(o.GID)) == nil
-}
-
-func (s SFTPFS) writeInPlace(p string, data []byte) error {
-	f, err := s.Client.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return err
-	}
-	return f.Close()
 }
